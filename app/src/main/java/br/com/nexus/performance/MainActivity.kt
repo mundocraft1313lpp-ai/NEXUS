@@ -2,13 +2,10 @@ package br.com.nexus.performance
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ComponentName
 import android.content.Context
-import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.Handler
-import android.os.IBinder
 import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -48,49 +45,14 @@ class MainActivity : ComponentActivity() {
     private var history by mutableStateOf("")
     private var custom by mutableStateOf("")
     private var closed = false
-    private var pending: Pair<String,String>? = null
-    private var bound = false
     private var generation = 0
     private val prefs by lazy { getSharedPreferences("nexus_local", Context.MODE_PRIVATE) }
-    private val args by lazy { Shizuku.UserServiceArgs(ComponentName(this, ShellService::class.java)).daemon(false).processNameSuffix("nexus_shell").tag("nexus_shell").version(1) }
     private val binderReceived = Shizuku.OnBinderReceivedListener { main.post { refreshConnection() } }
-    private val binderDead = Shizuku.OnBinderDeadListener { main.post { if (busy) fail("Shizuku desconectado. Confira alterações parciais."); refreshConnection() } }
+    private val binderDead = Shizuku.OnBinderDeadListener { main.post { if (busy) resultLabel = "Shizuku desconectado; finalizando operação…"; refreshConnection() } }
     private val permission = Shizuku.OnRequestPermissionResultListener { _, grant -> main.post {
         refreshConnection()
         if (grant != PackageManager.PERMISSION_GRANTED) resultLabel = "Permissão não concedida. Autorize no Shizuku."
     } }
-    private val connection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-            main.post {
-                val job = pending ?: return@post
-                if (!busy || closed || binder == null) return@post
-                pending = null
-                val token = generation
-                worker.execute {
-                    try {
-                        val service = IShellService.Stub.asInterface(binder)
-                        val r = JSONObject(service.execute(job.second))
-                        val code = r.getInt("code")
-                        val text = r.optString("output")
-                        val m = JSONObject(service.execute(Profiles.metrics))
-                        val metrics = m.optString("output")
-                        main.post {
-                            if (closed || token != generation) return@post
-                            updateMetrics(metrics)
-                            val result = if (code == 0) "Concluído — código 0" else "Atenção — código $code; confira o registro"
-                            output = "$text\n\n===== MEDIÇÃO FINAL =====\n$metrics"
-                            resultLabel = result
-                            record(job.first, result, output)
-                            finishJob()
-                        }
-                    } catch (e: Exception) {
-                        main.post { if (!closed && token == generation) fail("Falha: ${e.message}. Confira alterações parciais.") }
-                    }
-                }
-            }
-        }
-        override fun onServiceDisconnected(name: ComponentName?) { main.post { if (busy) fail("Serviço interrompido; confira alterações parciais.") } }
-    }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         custom = prefs.getString("custom", "") ?: ""
@@ -99,7 +61,7 @@ class MainActivity : ComponentActivity() {
         Shizuku.addBinderDeadListener(binderDead)
         Shizuku.addRequestPermissionResultListener(permission)
         refreshConnection()
-        setContent { MaterialTheme(colorScheme = darkColorScheme(primary = green, onPrimary = Color(0xFF052E16), background = bg, surface = panel)) { Screen() } }
+        setContent { MaterialTheme(colorScheme = darkColorScheme(primary = green, onPrimary = Color(0xFF052E16), background = bg, surface = panel, onBackground = Color(0xFFF1F5F9), onSurface = Color(0xFFF1F5F9), onSurfaceVariant = Color(0xFFB5C2CF))) { Surface(color = bg, contentColor = Color(0xFFF1F5F9)) { Screen() } } }
     }
     override fun onResume() { super.onResume(); refreshConnection() }
     private fun refreshConnection() {
@@ -111,7 +73,7 @@ class MainActivity : ComponentActivity() {
                 Shizuku.getVersion() < 12 -> "Shizuku incompatível; atualize"
                 Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED -> "Permissão necessária"
                 Shizuku.getUid() != 2000 -> "Inicie o Shizuku por ADB (sem root)"
-                else -> { authorized = true; "Shizuku autorizado • ADB" }
+                else -> { authorized = true; "Shizuku autorizado • ADB (shell sob demanda)" }
             }
         } catch (e: Exception) { "Shizuku indisponível" }
     }
@@ -131,13 +93,43 @@ class MainActivity : ComponentActivity() {
         if (busy) return
         refreshConnection()
         if (!authorized) { resultLabel = "Conecte e autorize o Shizuku primeiro."; return }
-        busy = true; resultLabel = "Executando $name…"; pending = name to script
+        busy = true
+        resultLabel = "Executando $name via shell ADB…"
+        output = "Iniciando conexão direta com Shizuku."
         generation += 1
         val token = generation
-        try { bound = true; Shizuku.bindUserService(args, connection) }
-        catch (e: Exception) { fail("Não foi possível conectar: ${e.message}"); return }
-        main.postDelayed({ if (!closed && busy && token == generation && pending != null) fail("Tempo limite ao conectar ao serviço.") }, 12000)
-        main.postDelayed({ if (!closed && busy && token == generation) fail("Tempo limite da operação; verifique o sistema antes de repetir.") }, 195000)
+        worker.execute {
+            try {
+                // The shell verifies UID before running the requested script.
+                val result = RemoteShell.run(script)
+                val code = result.getInt("code")
+                val log = result.optString("output")
+                val metrics = if (code == 0) {
+                    if (script == Profiles.metrics) log else {
+                        val measurement = RemoteShell.run(Profiles.metrics)
+                        measurement.optString("output")
+                    }
+                } else ""
+                main.post {
+                    if (closed || token != generation) return@post
+                    if (metrics.isNotBlank()) updateMetrics(metrics)
+                    val label = if (code == 0) "Concluído — código 0" else "Atenção — código $code; confira o registro"
+                    resultLabel = label
+                    output = log + if (metrics.isNotBlank() && script != Profiles.metrics) "\n\n===== MEDIÇÃO FINAL =====\n$metrics" else ""
+                    record(name, label, output)
+                    finishJob()
+                }
+            } catch (e: Exception) {
+                main.post {
+                    if (closed || token != generation) return@post
+                    val detail = "Falha no shell ADB: ${e.cause?.message ?: e.message ?: e.javaClass.simpleName}. Confira o Shizuku e possíveis alterações parciais."
+                    resultLabel = detail
+                    output = detail
+                    record(name, detail, "")
+                    finishJob()
+                }
+            }
+        }
     }
     private fun updateMetrics(m: String) {
         ram = Regex("(?m)^MemAvailable:\\s*(\\d+)").find(m)?.groupValues?.get(1)?.toLongOrNull()?.let { "%.2f GiB".format(Locale("pt","BR"), it / 1048576.0) } ?: "—"
@@ -150,13 +142,9 @@ class MainActivity : ComponentActivity() {
         history = ("$date • $name\n$result\n${log.take(5000)}\n\n" + history).take(30000)
         prefs.edit().putString("history", history).apply()
     }
-    private fun fail(message: String) {
-        output = message; resultLabel = message; record(pending?.first ?: "Operação", message, "")
-        finishJob()
-    }
     private fun finishJob() {
-        pending = null; busy = false; generation += 1
-        if (bound) { bound = false; runCatching { Shizuku.unbindUserService(args, connection, true) } }
+        busy = false
+        generation += 1
         refreshConnection()
     }
     private fun copy(text: String) { (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Nexus", text)) }
@@ -165,7 +153,6 @@ class MainActivity : ComponentActivity() {
         Shizuku.removeBinderReceivedListener(binderReceived)
         Shizuku.removeBinderDeadListener(binderDead)
         Shizuku.removeRequestPermissionResultListener(permission)
-        if (bound) runCatching { Shizuku.unbindUserService(args, connection, true) }
         main.removeCallbacksAndMessages(null); worker.shutdownNow(); super.onDestroy()
     }
     @Composable private fun Screen() {
@@ -175,7 +162,7 @@ class MainActivity : ComponentActivity() {
         Column(Modifier.fillMaxSize().background(bg).padding(horizontal = 14.dp)) {
             Spacer(Modifier.height(14.dp))
             Text("NEXUS", color = green, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Black)
-            Text("PERFORMANCE  /  1.0", style = MaterialTheme.typography.labelLarge, color = Color(0xFFB5C2CF))
+            Text("PERFORMANCE  /  1.0.1", style = MaterialTheme.typography.labelLarge, color = Color(0xFFB5C2CF))
             Spacer(Modifier.height(12.dp))
             Surface(color = panel, shape = MaterialTheme.shapes.medium) {
                 Column(Modifier.fillMaxWidth().padding(12.dp)) {
@@ -195,9 +182,9 @@ class MainActivity : ComponentActivity() {
                         OutlinedButton(onClick = { execute("RAM Boost V16", Profiles.ram) }, enabled = authorized && !busy, modifier = Modifier.fillMaxWidth()) { Text("RAM BOOST") }
                         OutlinedButton(onClick = { execute("Modo jogo (perfil V17)", Profiles.full) }, enabled = authorized && !busy, modifier = Modifier.fillMaxWidth()) { Text("MODO JOGO") }
                         OutlinedButton(onClick = { execute("Diagnóstico", Profiles.diagnostic) }, enabled = authorized && !busy, modifier = Modifier.fillMaxWidth()) { Text("DIAGNÓSTICO COMPLETO") }
-                        TextButton(onClick = { execute("Medição", Profiles.metrics) }, enabled = authorized && !busy) { Text("Atualizar indicadores") }
+                        TextButton(onClick = { execute("Medição", Profiles.metrics) }, enabled = authorized && !busy) { Text("Testar conexão / atualizar indicadores") }
                         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth(), color = green)
-                        Text(resultLabel, color = green)
+                        Text(resultLabel, color = if (resultLabel.startsWith("Falha") || resultLabel.startsWith("Atenção")) Color(0xFFFFCC80) else green)
                         Text("Registro da última execução", fontWeight = FontWeight.SemiBold)
                         TextButton(onClick = { copy(output) }) { Text("Copiar registro") }
                         Text(output, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
