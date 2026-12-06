@@ -70,40 +70,9 @@ object Profiles {
             echo '===== RAM DEPOIS ====='
             grep '^MemAvailable:' /proc/meminfo
             exit §errors
-        """.trimIndent().replace("__MIN__", threshold.toString()).replace("__GAME__", safeGame).replace('§', ' No log clearing or graphics counter resets.
-    val metrics = """
-        echo '===== RAM ====='
-        grep -E '^(MemTotal|MemAvailable|MemFree|SwapTotal|SwapFree):' /proc/meminfo
-        echo '===== TELA ====='
-        wm size
-        wm density
-        dumpsys display | grep mActiveSfDisplayMode
-        echo '===== CPU ====='
-        for p in /sys/devices/system/cpu/cpufreq/policy*; do
-          echo "${'$'}p"
-          cat "${'$'}p/scaling_min_freq" "${'$'}p/scaling_max_freq" 2>/dev/null
-        done
-        echo '===== TEMPERATURA ====='
-        dumpsys thermalservice | grep 'Thermal Status'
-    """.trimIndent()
-    val diagnostic = metrics + "\n" + """
-        echo '===== SISTEMA ====='
-        date; getprop ro.product.model; getprop ro.build.version.release; id
-        echo '===== RAM POR PROCESSO ====='
-        dumpsys meminfo | sed -n '/Total PSS by process:/,+25p'
-        echo '===== FLUIDEZ ====='
-        for app in com.miui.home com.android.systemui com.openai.chatgpt com.whatsapp; do
-          echo "${'$'}app"
-          dumpsys gfxinfo "${'$'}app" | grep -iE 'Total frames rendered|Janky frames:|95th percentile|95th gpu percentile'
-        done
-        echo '===== ENCERRAMENTOS ====='
-        logcat -d -s lowmemorykiller lmkd | tail -n 12
-        echo '===== APPS DESATIVADOS ====='
-        pm list packages -d --user 0
-    """.trimIndent()
-}
-)
+        """.trimIndent().replace("__MIN__", threshold.toString()).replace("__GAME__", safeGame).replace('§', 36.toChar())
     }
+
     // Diagnostic is read-only. No log clearing or graphics counter resets.
     val metrics = """
         echo '===== RAM ====='
